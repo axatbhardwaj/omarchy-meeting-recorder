@@ -18,7 +18,8 @@ use crate::transcribe::{
     sample_to_ms,
 };
 
-/// Maximum chunk length sent to the local worker (30 s).
+/// The local worker accepts 0.1 to 30 seconds of mono 16 kHz audio.
+const MIN_CHUNK_SAMPLES: usize = WHISPER_RATE / 10;
 const MAX_CHUNK_SAMPLES: usize = WHISPER_RATE * 30;
 /// Search window around the target split point to find the quietest pause.
 const SPLIT_SEARCH_SAMPLES: usize = WHISPER_RATE * 5;
@@ -83,7 +84,7 @@ pub(crate) fn split_region(track: &[f32], region: Region) -> Vec<Region> {
         let lo = target
             .saturating_sub(SPLIT_SEARCH_SAMPLES)
             .max(start + FRAME_SAMPLES);
-        let hi = target.min(end.saturating_sub(FRAME_SAMPLES));
+        let hi = target.min(end.saturating_sub(MIN_CHUNK_SAMPLES));
         let mut best_pos = target.min(end);
         let mut best_energy = f32::INFINITY;
         let mut pos = lo;
@@ -148,6 +149,8 @@ fn chunks_for(track: &[f32], regions: &[Region], speakers: &Speakers) -> Vec<Reg
         }
         chunks.extend(split_region(track, region));
     }
+    // A clip or a speaker change can leave a sub-100ms fragment.
+    chunks.retain(|c| c.end - c.start >= MIN_CHUNK_SAMPLES);
     chunks
 }
 
@@ -169,17 +172,18 @@ impl Worker {
         let model = data_dir().join(MODEL);
         if !model.is_file() {
             return Err(format!(
-                "Missing local Cohere model at {}. Run `superwhisper models download cohere-transcription`.",
+                "Missing local Cohere model at {}. Run `superwhisper models download cohere-transcription`",
                 model.display()
             ));
         }
         let bin = [
             PathBuf::from("/opt/superwhisper/bin/asr-worker"),
+            data_dir().join("superwhisper/app/current/bin/asr-worker"),
             glib::home_dir().join(".local/share/superwhisper/app/current/bin/asr-worker"),
         ]
         .into_iter()
         .find(|path| path.is_file())
-        .ok_or("Missing Superwhisper asr-worker. Install or update Superwhisper for Linux.")?;
+        .ok_or("Missing Superwhisper asr-worker. Install or update Superwhisper for Linux")?;
 
         let mut command = Command::new(&bin);
         command.arg(model).arg("cpu");
@@ -300,6 +304,10 @@ pub(crate) fn side_pass(
         return Err(CANCELLED.into());
     }
     let chunks = chunks_for(track, regions, speakers);
+    if chunks.is_empty() {
+        emit(events, Event::Progress(progress_range.1));
+        return Ok((Vec::new(), None));
+    }
     let total_samples: usize = chunks
         .iter()
         .map(|r| r.end.saturating_sub(r.start))
@@ -422,6 +430,34 @@ mod tests {
         assert_eq!(parts[2].start, WHISPER_RATE * 9);
         assert_eq!(parts[2].end, track.len());
         assert!(parts.windows(2).all(|p| p[0].end == p[1].start));
+    }
+
+    #[test]
+    fn short_audio_and_trailing_fades_respect_worker_minimum() {
+        let speakers = Speakers::Side("You", vec![]);
+        let mut track = vec![0.5; MAX_CHUNK_SAMPLES + WHISPER_RATE * 60 / 1000];
+        let end = track.len();
+        for (i, sample) in track.iter_mut().rev().take(WHISPER_RATE / 2).enumerate() {
+            *sample = i as f32 / WHISPER_RATE as f32;
+        }
+        let chunks = |end| {
+            chunks_for(
+                &track,
+                &[Region {
+                    start: 0,
+                    onset: 0,
+                    end,
+                }],
+                &speakers,
+            )
+        };
+        let parts = chunks(end);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].end, parts[1].start);
+        assert_eq!(parts[1].end, end);
+        assert!(parts.iter().all(|c| c.end - c.start >= WHISPER_RATE / 10));
+        assert!(chunks(WHISPER_RATE * 90 / 1000).is_empty());
+        assert_eq!(chunks(WHISPER_RATE / 10).len(), 1);
     }
 
     #[test]
