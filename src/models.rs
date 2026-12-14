@@ -1,8 +1,8 @@
-//! Which whisper model transcribes, where it is on disk, and fetching it.
+//! Select local Superwhisper or locate and fetch an explicit Whisper model.
 //!
 //! The model is picked with `--model` on the command line, or `model = "…"`
 //! in `~/.config/omarchy-meeting-recorder/config.toml`, and is
-//! `large-v3-turbo` otherwise. A name from `MODELS` is looked for in the app's
+//! Superwhisper’s local Cohere model otherwise. A name from `MODELS` is looked for in the app's
 //! own model folder and in voxtype's (same files, no need to have them twice),
 //! and downloaded when it is in neither. A path to a `.bin` file is used as is.
 
@@ -14,10 +14,10 @@ use whisper_rs::DtwModelPreset;
 
 use crate::transcribe::{Abort, Events, download, models_dir};
 
-pub const DEFAULT: &str = "large-v3-turbo";
+pub const DEFAULT: &str = SUPERWHISPER;
 pub const SUPERWHISPER: &str = "superwhisper";
 
-/// True when the configured backend is the local `superwhisper` CLI instead of whisper.cpp.
+/// True when the recorder should use Superwhisper’s local recognition worker.
 pub fn is_superwhisper() -> bool {
     configured().eq_ignore_ascii_case(SUPERWHISPER)
 }
@@ -129,7 +129,7 @@ pub fn configured() -> String {
                 let (key, value) = line.split_once('=')?;
                 (key.trim() == "model").then(|| {
                     let value = value.split('#').next().unwrap_or("");
-                    value.trim().trim_matches('"').to_owned()
+                    value.trim().trim_matches(['"', '\'']).to_owned()
                 })
             })
         })
@@ -218,6 +218,12 @@ pub fn dtw_preset() -> Option<DtwModelPreset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_uses_superwhisper_without_a_whisper_download() {
+        assert_eq!(DEFAULT, SUPERWHISPER);
+        assert!(known(DEFAULT).is_none());
+    }
 
     #[test]
     fn names_and_file_names_both_resolve() {
