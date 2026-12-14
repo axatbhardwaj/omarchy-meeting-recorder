@@ -548,7 +548,7 @@ fn locate(map: &[(usize, Region)], glued_ms: i64) -> (i64, usize) {
 // ---------------------------------------------------------------------------
 // Model
 
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -725,6 +725,7 @@ pub fn transcribe(
                 track,
                 regions,
                 speakers,
+                &language,
                 (done, done + share),
                 events,
                 abort,
@@ -1016,7 +1017,15 @@ fn whisper_pass(
     abort: &Abort,
 ) -> Result<Transcript, String> {
     let (segments, detected) = if crate::models::is_superwhisper() {
-        crate::superwhisper::side_pass(mixed, regions, speakers, (0.0, 1.0), events, abort)?
+        crate::superwhisper::side_pass(
+            mixed,
+            regions,
+            speakers,
+            language,
+            (0.0, 1.0),
+            events,
+            abort,
+        )?
     } else {
         let context = load_whisper(events, abort)?;
         side_pass(
