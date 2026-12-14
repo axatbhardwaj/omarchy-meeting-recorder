@@ -114,6 +114,43 @@ pub(crate) fn split_region(track: &[f32], region: Region) -> Vec<Region> {
     out
 }
 
+/// Cohere returns one text per request without word times. Cut at speaker
+/// changes before the duration limit, so a long region can have many labels.
+fn chunks_for(track: &[f32], regions: &[Region], speakers: &Speakers) -> Vec<Region> {
+    let (Speakers::Side(_, turns) | Speakers::Turns(turns)) = speakers;
+    let mut changes = turns
+        .windows(2)
+        .filter_map(|pair| {
+            let (left, right) = (&pair[0], &pair[1]);
+            if left.speaker == right.speaker || right.end_ms <= left.end_ms {
+                return None;
+            }
+            let midpoint = (left.end_ms + right.start_ms) / 2;
+            Some((
+                midpoint as usize * WHISPER_RATE / 1000,
+                right.start_ms as usize * WHISPER_RATE / 1000,
+            ))
+        })
+        .peekable();
+    let mut chunks = Vec::new();
+    for mut region in regions.iter().copied() {
+        while let Some(&(cut, next)) = changes.peek() {
+            if cut >= region.end {
+                break;
+            }
+            changes.next();
+            if cut <= region.onset || next >= region.end {
+                continue;
+            }
+            chunks.extend(split_region(track, Region { end: cut, ..region }));
+            region.start = cut;
+            region.onset = cut.max(next);
+        }
+        chunks.extend(split_region(track, region));
+    }
+    chunks
+}
+
 struct Worker {
     child: Child,
     io: UnixStream,
@@ -262,11 +299,7 @@ pub(crate) fn side_pass(
     if abort.load(Ordering::Relaxed) {
         return Err(CANCELLED.into());
     }
-    let chunks: Vec<Region> = regions
-        .iter()
-        .copied()
-        .flat_map(|r| split_region(track, r))
-        .collect();
+    let chunks = chunks_for(track, regions, speakers);
     let total_samples: usize = chunks
         .iter()
         .map(|r| r.end.saturating_sub(r.start))
@@ -349,6 +382,46 @@ mod tests {
         assert_eq!(s0, 0);
         assert_eq!(s1, i16::MAX);
         assert_eq!(s2, -i16::MAX);
+    }
+
+    #[test]
+    fn splits_changes_of_speaker_without_losing_or_repeating_audio() {
+        use crate::diarize::Turn;
+        let track = vec![0.1; WHISPER_RATE * 12];
+        let region = Region {
+            start: 0,
+            onset: 0,
+            end: track.len(),
+        };
+        let speakers = Speakers::Turns(vec![
+            Turn {
+                start_ms: 0,
+                end_ms: 3000,
+                speaker: 0,
+            },
+            Turn {
+                start_ms: 3200,
+                end_ms: 5500,
+                speaker: 0,
+            },
+            Turn {
+                start_ms: 6500,
+                end_ms: 9500,
+                speaker: 1,
+            },
+            Turn {
+                start_ms: 8500,
+                end_ms: 12000,
+                speaker: 2,
+            },
+        ]);
+        let parts = chunks_for(&track, &[region], &speakers);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].end, WHISPER_RATE * 6);
+        assert_eq!(parts[1].onset, WHISPER_RATE * 13 / 2);
+        assert_eq!(parts[2].start, WHISPER_RATE * 9);
+        assert_eq!(parts[2].end, track.len());
+        assert!(parts.windows(2).all(|p| p[0].end == p[1].start));
     }
 
     #[test]
