@@ -1,35 +1,30 @@
-//! Transcription backend powered by the local `superwhisper` CLI
-//! (`superwhisper transcribe <file>` + `superwhisper read`).
-//!
-//! Reuses the app's dual-track speech regions and speaker diarization so
-//! speaker labels, clickable waveform timestamps, chapters, and live progress
-//! all work identically to the built-in whisper.cpp backend, while delegating
-//! speech-to-text to Superwhisper (Cloud when online, Cohere Transcribe when
-//! offline, according to the user's Superwhisper settings).
+//! One local Superwhisper Cohere worker per track. The dictation service,
+//! its processing mode and its transcript history are independent of meetings.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use gtk::glib;
+use serde_json::{Value, json};
 
 use crate::transcribe::{
-    Abort, CANCELLED, Event, Events, Region, Segment, Speakers, WHISPER_RATE, emit, sample_to_ms,
+    Abort, CANCELLED, Event, Events, Region, Segment, Speakers, WHISPER_RATE, data_dir, emit,
+    sample_to_ms,
 };
 
-/// Maximum chunk length sent to `superwhisper transcribe` at once (30 s).
+/// Maximum chunk length sent to the local worker (30 s).
 const MAX_CHUNK_SAMPLES: usize = WHISPER_RATE * 30;
 /// Search window around the target split point to find the quietest pause.
 const SPLIT_SEARCH_SAMPLES: usize = WHISPER_RATE * 5;
 const FRAME_SAMPLES: usize = WHISPER_RATE * 30 / 1000;
-const POLL_INTERVAL: Duration = Duration::from_millis(150);
-const IDLE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
-const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const WORKER_TIMEOUT: Duration = Duration::from_secs(120);
+const MODEL: &str = "superwhisper/models/cohere-transcribe-03-2026-Q4_K_M.gguf";
 
 struct TempFileGuard(PathBuf);
 
@@ -40,20 +35,18 @@ impl Drop for TempFileGuard {
 }
 
 /// Write mono f32 samples (-1.0..=1.0) as a standard 16-bit PCM WAV file.
-pub(crate) fn write_pcm16_wav(
-    path: &Path,
-    samples: &[f32],
-    sample_rate: u32,
-) -> Result<(), String> {
+fn write_pcm16_wav(samples: &[f32], sample_rate: u32) -> Result<TempFileGuard, String> {
+    // GLib creates the file exclusively with mode 0600. Keep the original
+    // descriptor and guard the path even if encoding or flushing fails.
+    let (fd, path) = glib::file_open_tmp(Some("omarchy-meeting-XXXXXX.wav"))
+        .map_err(|e| format!("could not create temp wav: {e}"))?;
+    let guard = TempFileGuard(path);
+    let mut w = BufWriter::new(File::from(fd));
+    let write_err = |e: std::io::Error| format!("could not write temp wav: {e}");
     let data_bytes = (samples.len() * 2) as u32;
     let riff_size = 36u32.saturating_add(data_bytes);
     let byte_rate = sample_rate * 2;
 
-    let file = File::create(path)
-        .map_err(|e| format!("could not create temp wav {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(file);
-
-    let write_err = |e: std::io::Error| format!("could not write temp wav {}: {e}", path.display());
     w.write_all(b"RIFF").map_err(write_err)?;
     w.write_all(&riff_size.to_le_bytes()).map_err(write_err)?;
     w.write_all(b"WAVE").map_err(write_err)?;
@@ -74,7 +67,7 @@ pub(crate) fn write_pcm16_wav(
         w.write_all(&pcm.to_le_bytes()).map_err(write_err)?;
     }
     w.flush().map_err(write_err)?;
-    Ok(())
+    Ok(guard)
 }
 
 /// Split regions longer than `MAX_CHUNK_SAMPLES` at the quietest 30 ms frame
@@ -87,16 +80,15 @@ pub(crate) fn split_region(track: &[f32], region: Region) -> Vec<Region> {
 
     while end.saturating_sub(start) > MAX_CHUNK_SAMPLES {
         let target = start + MAX_CHUNK_SAMPLES;
-        let lo = target.saturating_sub(SPLIT_SEARCH_SAMPLES).max(start + FRAME_SAMPLES);
+        let lo = target
+            .saturating_sub(SPLIT_SEARCH_SAMPLES)
+            .max(start + FRAME_SAMPLES);
         let hi = target.min(end.saturating_sub(FRAME_SAMPLES));
         let mut best_pos = target.min(end);
         let mut best_energy = f32::INFINITY;
         let mut pos = lo;
         while pos + FRAME_SAMPLES <= hi {
-            let energy: f32 = track[pos..pos + FRAME_SAMPLES]
-                .iter()
-                .map(|s| s * s)
-                .sum();
+            let energy: f32 = track[pos..pos + FRAME_SAMPLES].iter().map(|s| s * s).sum();
             if energy < best_energy {
                 best_energy = energy;
                 best_pos = pos + FRAME_SAMPLES / 2;
@@ -122,199 +114,154 @@ pub(crate) fn split_region(track: &[f32], region: Region) -> Vec<Region> {
     out
 }
 
-fn next_temp_wav() -> PathBuf {
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "omarchy-meeting-recorder-sw-{}-{n}.wav",
-        std::process::id()
-    ))
+struct Worker {
+    child: Child,
+    io: UnixStream,
 }
 
-fn binary_name() -> String {
-    std::env::var("OMARCHY_MEETING_SUPERWHISPER_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "superwhisper".to_owned())
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum StartResponse {
-    AsyncSession(u64),
-    ImmediateText(String),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ReadPoll {
-    Pending,
-    Superseded(u64),
-    Done {
-        text: String,
-        language: Option<String>,
-    },
-}
-
-fn non_empty_str(v: &Value, key: &str) -> Option<String> {
-    v.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn parse_start_response(stdout: &str) -> Result<StartResponse, String> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Ok(StartResponse::ImmediateText(String::new()));
-    }
-    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return Ok(StartResponse::ImmediateText(trimmed.to_owned()));
-    };
-    if val.get("ok").and_then(Value::as_bool) == Some(false) {
-        let detail = non_empty_str(&val, "error").unwrap_or_else(|| trimmed.to_owned());
-        return Err(format!("superwhisper transcribe rejected request: {detail}"));
-    }
-    if let Some(id) = val.get("session_id").and_then(Value::as_u64) {
-        return Ok(StartResponse::AsyncSession(id));
-    }
-    if let Some(err) = non_empty_str(&val, "error") {
-        return Err(format!("superwhisper transcribe failed: {err}"));
-    }
-    Ok(StartResponse::ImmediateText(trimmed.to_owned()))
-}
-
-fn parse_read_response(stdout: &str, expected_session_id: u64) -> Result<ReadPoll, String> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Ok(ReadPoll::Pending);
-    }
-    let val: Value = serde_json::from_str(trimmed)
-        .map_err(|e| format!("invalid JSON from superwhisper read: {e}"))?;
-    let Some(session_id) = val.get("session_id").and_then(Value::as_u64) else {
-        return Ok(ReadPoll::Pending);
-    };
-    if session_id < expected_session_id {
-        return Ok(ReadPoll::Pending);
-    }
-    if session_id > expected_session_id {
-        return Ok(ReadPoll::Superseded(session_id));
-    }
-    if let Some(err) = non_empty_str(&val, "error") {
-        return Err(format!("superwhisper transcription failed: {err}"));
-    }
-    let text = ["prepared", "vocabulary_corrected", "raw", "text", "inserted_text"]
-        .into_iter()
-        .find_map(|k| non_empty_str(&val, k))
-        .unwrap_or_default();
-    let language = non_empty_str(&val, "language");
-    Ok(ReadPoll::Done { text, language })
-}
-
-fn format_cmd_failure(bin: &str, subcmd: &str, output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let detail = match (stderr.is_empty(), stdout.is_empty()) {
-        (false, false) => format!("{stderr} ({stdout})"),
-        (false, true) => stderr,
-        (true, false) => stdout,
-        (true, true) => format!("exited with {}", output.status),
-    };
-    format!("{bin} {subcmd} failed: {detail}")
-}
-
-fn wait_until_idle(bin: &str, abort: &Abort) -> Result<(), String> {
-    let deadline = Instant::now() + IDLE_WAIT_TIMEOUT;
-    loop {
-        if abort.load(Ordering::Relaxed) {
-            return Err(CANCELLED.into());
-        }
-        let Ok(output) = Command::new(bin).arg("status").output() else {
-            return Ok(());
-        };
-        if !output.status.success() {
-            return Ok(());
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
-            return Ok(());
-        };
-        match val.get("phase").and_then(Value::as_str) {
-            None | Some("idle") => return Ok(()),
-            Some(phase) => {
-                if Instant::now() >= deadline {
-                    return Err(format!(
-                        "{bin} stayed busy (phase: {phase}) for {}s",
-                        IDLE_WAIT_TIMEOUT.as_secs()
-                    ));
-                }
-                std::thread::sleep(POLL_INTERVAL);
-            }
-        }
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Also runs on cancellation, malformed output and startup timeout.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-pub(crate) fn transcribe_wav(
-    bin: &str,
-    wav_path: &Path,
-    abort: &Abort,
-) -> Result<(String, Option<String>), String> {
-    wait_until_idle(bin, abort)?;
-
-    let output = Command::new(bin)
-        .arg("transcribe")
-        .arg(wav_path)
-        .output()
-        .map_err(|e| format!("could not run {bin} transcribe: {e}"))?;
-    if !output.status.success() {
-        return Err(format_cmd_failure(bin, "transcribe", &output));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let session_id = match parse_start_response(&stdout)? {
-        StartResponse::ImmediateText(text) => return Ok((text, None)),
-        StartResponse::AsyncSession(id) => id,
-    };
-
-    let deadline = Instant::now() + CHUNK_TIMEOUT;
-    loop {
-        if abort.load(Ordering::Relaxed) {
-            return Err(CANCELLED.into());
-        }
-        let read_out = Command::new(bin)
-            .arg("read")
-            .output()
-            .map_err(|e| format!("could not run {bin} read: {e}"))?;
-        if read_out.status.success() {
-            let read_stdout = String::from_utf8_lossy(&read_out.stdout);
-            match parse_read_response(&read_stdout, session_id)? {
-                ReadPoll::Done { text, language } => return Ok((text, language)),
-                ReadPoll::Superseded(other) => {
-                    return Err(format!(
-                        "{bin} session {session_id} was superseded by session {other}"
-                    ));
-                }
-                ReadPoll::Pending => {}
-            }
-        }
-        if Instant::now() >= deadline {
+impl Worker {
+    fn start(abort: &Abort) -> Result<Self, String> {
+        let model = data_dir().join(MODEL);
+        if !model.is_file() {
             return Err(format!(
-                "timed out waiting for {bin} session {session_id} after {}s",
-                CHUNK_TIMEOUT.as_secs()
+                "Missing local Cohere model at {}. Run `superwhisper models download cohere-transcription`.",
+                model.display()
             ));
         }
-        std::thread::sleep(POLL_INTERVAL);
+        let bin = [
+            PathBuf::from("/opt/superwhisper/bin/asr-worker"),
+            glib::home_dir().join(".local/share/superwhisper/app/current/bin/asr-worker"),
+        ]
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or("Missing Superwhisper asr-worker. Install or update Superwhisper for Linux.")?;
+
+        let mut command = Command::new(&bin);
+        command.arg(model).arg("cpu");
+        let mut worker =
+            Self::spawn(command).map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+        worker.wait_ready(abort)?;
+        Ok(worker)
+    }
+
+    fn wait_ready(&mut self, abort: &Abort) -> Result<(), String> {
+        let ready = self.reply(abort, WORKER_TIMEOUT)?;
+        if ready["ready"] != true || ready["backend"] != "CPU" {
+            return Err("Superwhisper did not start the local CPU backend".into());
+        }
+        Ok(())
+    }
+
+    fn spawn(mut command: Command) -> std::io::Result<Self> {
+        // A private socket pair gives stdin/stdout deadlines without a reader
+        // thread that could outlive a cancelled meeting.
+        let (io, peer) = UnixStream::pair()?;
+        io.set_read_timeout(Some(Duration::from_millis(100)))?;
+        io.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let child = command
+            .stdin(OwnedFd::from(peer.try_clone()?))
+            .stdout(OwnedFd::from(peer))
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(Self { child, io })
+    }
+
+    fn reply(&mut self, abort: &Abort, timeout: Duration) -> Result<Value, String> {
+        let deadline = Instant::now() + timeout;
+        // Only one request is outstanding. Limit even a partial line from
+        // a broken worker, and check cancellation between reads.
+        let mut line = [0; 64 * 1024];
+        let mut len = 0;
+        loop {
+            if abort.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for Superwhisper asr-worker".into());
+            }
+            match self.io.read(&mut line[len..]) {
+                Ok(0) => return Err("Superwhisper asr-worker closed before replying".into()),
+                Ok(n) => {
+                    len += n;
+                    if line[len - n..len].contains(&b'\n') {
+                        break;
+                    }
+                    if len == line.len() {
+                        return Err("oversized Superwhisper response".into());
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(format!("could not read Superwhisper response: {e}")),
+            }
+        }
+        let reply: Value = serde_json::from_slice(&line[..len])
+            .map_err(|e| format!("invalid Superwhisper response: {e}"))?;
+        if !reply["error"].is_null() {
+            return Err(format!(
+                "Superwhisper asr-worker failed: {}",
+                reply["error"]
+            ));
+        }
+        Ok(reply)
+    }
+
+    fn transcribe(
+        &mut self,
+        id: usize,
+        wav: &Path,
+        language: &str,
+        abort: &Abort,
+    ) -> Result<(String, Option<String>), String> {
+        let wav = std::path::absolute(wav).map_err(|e| e.to_string())?;
+        let wav = wav.to_str().ok_or("temporary WAV path is not UTF-8")?;
+        let request = json!({"id": id, "wav": wav, "language": language});
+        self.io
+            .write_all(format!("{request}\n").as_bytes())
+            .map_err(|e| format!("could not send audio path to Superwhisper: {e}"))?;
+        let reply = self.reply(abort, WORKER_TIMEOUT)?;
+        if reply["id"] != id {
+            return Err("unexpected Superwhisper response ID".into());
+        }
+        let text = reply["text"]
+            .as_str()
+            .ok_or("missing Superwhisper transcript")?;
+        let language = reply["language"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "auto")
+            .map(str::to_owned);
+        Ok((text.trim().to_owned(), language))
     }
 }
 
-/// Transcribe all speech regions of one track through `superwhisper transcribe`.
+/// Reuse the loaded Cohere model across every chunk on this side.
 pub(crate) fn side_pass(
     track: &[f32],
     regions: &[Region],
     speakers: &Speakers,
+    language: &str,
     progress_range: (f64, f64),
     events: &Events,
     abort: &Abort,
 ) -> Result<(Vec<Segment>, Option<String>), String> {
-    let bin = binary_name();
+    if abort.load(Ordering::Relaxed) {
+        return Err(CANCELLED.into());
+    }
     let chunks: Vec<Region> = regions
         .iter()
         .copied()
@@ -328,15 +275,16 @@ pub(crate) fn side_pass(
 
     emit(
         events,
-        Event::Stage("Transcribing with Superwhisper…".into()),
+        Event::Stage("Transcribing locally with Superwhisper Cohere…".into()),
     );
 
+    let mut worker = Worker::start(abort)?;
     let mut segments = Vec::new();
     let mut detected_language: Option<String> = None;
     let mut done_samples = 0usize;
     let (p0, p1) = progress_range;
 
-    for chunk in chunks {
+    for (index, chunk) in chunks.into_iter().enumerate() {
         if abort.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
@@ -345,10 +293,9 @@ pub(crate) fn side_pass(
             continue;
         }
         let slice = &track[chunk.start..end];
-        let wav_guard = TempFileGuard(next_temp_wav());
-        write_pcm16_wav(&wav_guard.0, slice, WHISPER_RATE as u32)?;
-        let (text, lang) = transcribe_wav(&bin, &wav_guard.0, abort)?;
-        drop(wav_guard);
+        let wav = write_pcm16_wav(slice, WHISPER_RATE as u32)?;
+        let (text, lang) = worker.transcribe(index + 1, &wav.0, language, abort)?;
+        drop(wav);
 
         if detected_language.is_none() && lang.is_some() {
             detected_language = lang;
@@ -382,10 +329,14 @@ mod tests {
 
     #[test]
     fn writes_valid_pcm16_wav_header_and_samples() {
-        let wav = next_temp_wav();
-        write_pcm16_wav(&wav, &[0.0, 1.0, -1.0, 0.5], 16_000).unwrap();
-        let bytes = std::fs::read(&wav).unwrap();
-        let _ = std::fs::remove_file(&wav);
+        use std::os::unix::fs::PermissionsExt;
+
+        let wav = write_pcm16_wav(&[0.0, 1.0, -1.0, 0.5], 16_000).unwrap();
+        let path = wav.0.clone();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let bytes = std::fs::read(&path).unwrap();
+        drop(wav);
+        assert!(!path.exists());
 
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
@@ -419,58 +370,66 @@ mod tests {
         assert_eq!(parts[1].start, parts[0].end);
         assert_eq!(parts[1].end, track.len());
     }
-
-    #[test]
-    fn parses_async_start_response_and_errors() {
-        assert_eq!(
-            parse_start_response(r#"{"ok":true,"session_id":76}"#).unwrap(),
-            StartResponse::AsyncSession(76)
-        );
-        assert_eq!(
-            parse_start_response("plain transcript").unwrap(),
-            StartResponse::ImmediateText("plain transcript".into())
-        );
-        let err = parse_start_response(r#"{"ok":false,"error":"busy"}"#).unwrap_err();
-        assert!(err.contains("busy"));
+    fn fake_worker(script: &str) -> Worker {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script);
+        Worker::spawn(command).unwrap()
     }
 
     #[test]
-    fn parses_read_response_prefers_prepared_and_handles_silence_and_errors() {
+    fn reuses_worker_and_forwards_language_for_each_chunk() {
+        let mut worker = fake_worker(
+            r#"
+            echo '{"ready":true,"backend":"CPU"}'
+            read -r first
+            case "$first" in *'"language":"auto"'*) ;; *) exit 1 ;; esac
+            case "$first" in *'"wav":"/a b.wav"'*) ;; *) exit 1 ;; esac
+            echo '{"id":1,"language":"fr","text":" Bonjour "}'
+            read -r second
+            case "$second" in *'"language":"fr"'*) ;; *) exit 1 ;; esac
+            case "$second" in *'"id":2'*) ;; *) exit 1 ;; esac
+            echo '{"id":2,"text":""}'
+        "#,
+        );
+        let abort = Abort::default();
+        worker.wait_ready(&abort).unwrap();
+        let wav = Path::new("/a b.wav");
         assert_eq!(
-            parse_read_response(r#"{"session_id":75,"prepared":"old"}"#, 76).unwrap(),
-            ReadPoll::Pending
+            worker.transcribe(1, wav, "auto", &abort).unwrap(),
+            ("Bonjour".into(), Some("fr".into()))
         );
         assert_eq!(
-            parse_read_response(r#"{"session_id":78,"prepared":"newer"}"#, 76).unwrap(),
-            ReadPoll::Superseded(78)
+            worker.transcribe(2, wav, "fr", &abort).unwrap(),
+            (String::new(), None)
         );
-        assert_eq!(
-            parse_read_response(
-                r#"{"session_id":76,"prepared":"Hello World.","text":"hello world.","language":"en"}"#,
-                76
-            )
-            .unwrap(),
-            ReadPoll::Done {
-                text: "Hello World.".into(),
-                language: Some("en".into()),
-            }
-        );
-        assert_eq!(
-            parse_read_response(
-                r#"{"session_id":77,"raw":"","text":"","warning":"No speech detected"}"#,
-                77
-            )
-            .unwrap(),
-            ReadPoll::Done {
-                text: String::new(),
-                language: None,
-            }
-        );
-        let err = parse_read_response(
-            r#"{"session_id":76,"error":"Cannot read cloud audio"}"#,
-            76,
-        )
-        .unwrap_err();
-        assert!(err.contains("Cannot read cloud audio"));
+    }
+
+    #[test]
+    fn rejects_bad_replies_instead_of_inserting_them_into_meetings() {
+        for (reply, reason) in [
+            (r#"{"id":2,"text":"wrong chunk"}"#, "ID"),
+            (r#"{"id":1,"error":"decode failed"}"#, "decode failed"),
+            (r#"{"id":1}"#, "missing"),
+            ("not JSON", "invalid"),
+        ] {
+            let mut worker = fake_worker(&format!("read -r request; echo '{reply}'"));
+            let err = worker
+                .transcribe(1, Path::new("/a.wav"), "en", &Abort::default())
+                .unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
+
+    #[test]
+    fn partial_response_times_out_and_cancellation_reaps_the_worker() {
+        let mut worker = fake_worker("printf '{'; read -r request");
+        let abort = Abort::default();
+        let err = worker.reply(&abort, Duration::from_millis(20)).unwrap_err();
+        assert!(err.contains("timed out"));
+        abort.store(true, Ordering::Relaxed);
+        assert_eq!(worker.wait_ready(&abort).unwrap_err(), CANCELLED);
+        let pid = worker.child.id();
+        drop(worker);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 }
