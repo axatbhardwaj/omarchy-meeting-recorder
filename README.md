@@ -6,29 +6,15 @@ No bot joins your call, and no audio leaves your computer. It works with any mee
 
 ![The done screen in Tokyo Night: chapters on the left, the transcript on the right, a waveform player above it](screenshots/hero.webp)
 
-Open the app, check that both meters move, and press **Start recording**. When you stop, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) transcribes the meeting while a 90s animation keeps you company. You get the transcript with who said what, a player to listen back from any line, and chapters written by the coding agent you already use. Everything takes the colours of your Omarchy theme.
+Open the app, check that both meters move, and press **Start recording**. When you stop, Superwhisper’s local Cohere model transcribes the meeting while a 90s animation keeps you company. You get the transcript with who said what, a player to listen back from any line, and chapters written by the coding agent you already use. Everything takes the colours of your Omarchy theme.
 
 Built for Omarchy on Hyprland (GTK 4 and libadwaita, written in Rust).
 
 ## Install
 
-Meeting Recorder is in the [Omarchy package repository](https://github.com/omacom/omarchy-pkgs):
+For this fork, [build from source](#build-from-source) in a checkout of [axatbhardwaj/omarchy-meeting-recorder](https://github.com/axatbhardwaj/omarchy-meeting-recorder). The Omarchy packages and the bundled `install.sh` install upstream.
 
-```bash
-yay -S omarchy-meeting-recorder
-```
-
-For now it is in the edge channel, so this works if you run Omarchy's edge packages; everyone else gets it with the next Omarchy release. Until then, this one line builds the same pacman package from the [PKGBUILD](packaging/aur/PKGBUILD) in this repository ([install.sh](install.sh) is ten lines, read it first if you like):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/jankeesvw/omarchy-meeting-recorder/main/install.sh | bash
-```
-
-Either way `sudo pacman -R omarchy-meeting-recorder-bin` removes it again.
-
-Then open **Meeting Recorder** from the launcher. The first transcription downloads the whisper model (about 1.6 GB, once), and the app shows you how far along it is. It offers to put a live waveform in your bar the first time, and the package prints the Hyprland rules for a floating window (also [below](#build-from-source)).
-
-Prefer to build it yourself? See [Build from source](#build-from-source), or grab the binary from the [latest release](https://github.com/jankeesvw/omarchy-meeting-recorder/releases/latest).
+Install Superwhisper for Linux. If the offline speech model is missing, run `superwhisper models download cohere-transcription` once (about 1.56 GB). Leave dictation on Cloud. Then open **Meeting Recorder** from the launcher. See [below](#build-from-source) for the bar widget and Hyprland rules.
 
 <p align="center"><img src="screenshots/transcribing-animation.webp" alt="The transcribing animation: a neon sun over a scrolling grid, the progress bar and the lines as they are recognised, with the speakers' names" width="420"></p>
 
@@ -80,7 +66,7 @@ The bar widget shows the same while you record: a pulsing dot, a small waveform 
 
 ### Transcribes on your own machine
 
-When you stop, the window switches straight to the transcribing animation: it saves the audio, then [whisper-rs](https://github.com/tazz4843/whisper-rs) transcribes the meeting, and the lines type themselves out with the speakers' names as they are recognised. It ends on 100% and DONE, and stays at least ten seconds, also for a short recording. Nothing is sent anywhere.
+When you stop, the window switches straight to the transcribing animation: it saves the audio, then the local model transcribes the meeting, and the lines type themselves out with the speakers' names as they are recognised. It ends on 100% and DONE, and stays at least ten seconds, also for a short recording. Speech recognition stays local. [Automatic chapters](#privacy) can send the transcript to your agent.
 
 <p align="center"><img src="screenshots/transcribing.webp" alt="The transcribing animation at 77 percent with lines from Maya and Tom" width="440"></p>
 
@@ -171,7 +157,7 @@ Both tracks are always recorded separately, and each is levelled to the same spe
 ## How it works
 
 - **Recording.** The microphones you picked (the default one, `@DEFAULT_SOURCE@`, until you pick) and the monitor of the default output (`@DEFAULT_MONITOR@`) are captured with `parec`, one process each. Because it follows the default output, switching to a headset during a call keeps working. When the audio stops coming in for a moment, say while a Bluetooth headset switches to its headset mode, that track gets silence for the time, so the two tracks stay in step. `ffmpeg` encodes the audio to Opus when you stop.
-- **Transcription.** After the call both tracks are mixed and transcribed in one pass with whisper-rs, using the `large-v3-turbo` model unless you pick another, so there is a single timeline. Long silences are skipped, which keeps whisper from inventing text in them, and word times come from whisper's attention alignment (DTW).
+- **Transcription.** Microphone and computer audio are transcribed separately, then merged into one timeline. Superwhisper’s local Cohere worker handles speech in chunks of up to 30 seconds. Playback timestamps and speaker labels apply to each chunk, so rapid speaker changes within one chunk may be missed.
 - **Who said what.** The mic and the computer audio are transcribed one at a time, so the side of each line is simply its track, and two people talking at once, or someone talking over music, are both kept. Through speakers the other side leaks into your mic; the app leaves out what is only that echo, also when it is loud enough to be heard as a voice of its own: a voice on the mic that only speaks while the computer audio does is echo. When several voices share one side, a colleague next to you or three people on the other end, they are told apart as well (see below): "You 1", "You 2" and "Remote 1", "Remote 2" and so on, each with its own name field.
 - **Imported files.** A single audio file has no second track to tell the speakers apart, so the voices themselves are told apart with NVIDIA's [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization), run locally through ONNX Runtime. It follows up to eight speakers, also when they talk at the same time, and numbers them "Speaker 1", "Speaker 2" and so on in the order they first speak. The number of speakers is found automatically (voices heard for only a few seconds are folded into the nearest real speaker) or can be fixed. A sentence always goes to one speaker as a whole. Similar voices and fast back-and-forth can still land on the wrong speaker, which the swap-speaker button fixes per line.
 - **Chapters.** The recorder runs `omarchy-default-agent`'s agent headless and with every tool switched off, in an empty working directory, bounded in time and size. Agents that cannot run without tools are not used.
@@ -181,27 +167,31 @@ Both tracks are always recorded separately, and each is levelled to the same spe
 
 ### The model
 
-The default is whisper's `large-v3-turbo`. To use another, set it in `~/.config/omarchy-meeting-recorder/config.toml`:
+Both `model = "superwhisper"` (the default) and `--model superwhisper` run Cohere Transcribe locally on the CPU. The recorder starts its own recognition worker. It never switches dictation modes or falls back to Cloud. It skips the retired `haoshoku-meeting-superwhisper` action.
+
+This integration uses the Linux `asr-worker` interface tested with Superwhisper 1.4.1 and its installed `cohere-transcribe-03-2026-Q4_K_M.gguf`. A future Superwhisper update could change that interface. A missing model or incompatible worker causes an error. Superwhisper dictation cleanup and vocabulary processing are separate.
+
+To explicitly use whisper.cpp instead, set a local model in `~/.config/omarchy-meeting-recorder/config.toml`.
 
 ```toml
 model = "small"   # tiny, tiny.en, base, base.en, small, small.en, medium, medium.en, large-v3, large-v3-turbo, or a path to a .bin file
 ```
 
-The command-line `transcribe` and `transcribe-file` take `--model` instead. When the configured model is not on disk yet, the start screen says so, with its size, and a Download button:
+The command-line `transcribe` and `transcribe-file` take `--model` instead. When a selected whisper.cpp model is not on disk yet, the start screen says so, with its size, and a Download button:
 
 <p align="center"><img src="screenshots/model-banner.webp" alt="The banner: The speech model (tiny, 75 MB) is needed to transcribe, with Download" width="600"></p>
 
-The app looks for `ggml-<model>.bin`, for instance `ggml-large-v3-turbo.bin`, in `~/.local/share/omarchy-meeting-recorder/models/`. If you use [voxtype](https://voxtype.io) and it already downloaded that model to `~/.local/share/voxtype/models/`, that copy is used. Otherwise it is downloaded (about 1.6 GB for `large-v3-turbo`) from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp), pinned to one revision. Finding speakers downloads the speaker model on first use (about 120 MB) to `nemotron-3-diarization/` in the same directory: the int8 ONNX export of Nemotron 3 Diarization from the [Hugging Face ONNX community](https://huggingface.co/onnx-community/Nemotron-3-Diarization-ONNX), pinned to one revision. The model is NVIDIA's, under the [OpenMDW license](https://huggingface.co/nvidia/Nemotron-3-Diarization). Both downloads are only kept when their SHA-256 matches the one the app ships with. ONNX Runtime is compiled into the binary, so nothing else is needed at runtime.
+For whisper.cpp the app looks for `ggml-<model>.bin`, for instance `ggml-large-v3-turbo.bin`, in `~/.local/share/omarchy-meeting-recorder/models/`. If you use [voxtype](https://voxtype.io) and it already downloaded that model to `~/.local/share/voxtype/models/`, that copy is used. Otherwise it is downloaded (about 1.6 GB for `large-v3-turbo`) from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp), pinned to one revision. Finding speakers downloads the speaker model on first use (about 120 MB) to `nemotron-3-diarization/` in the same directory: the int8 ONNX export of Nemotron 3 Diarization from the [Hugging Face ONNX community](https://huggingface.co/onnx-community/Nemotron-3-Diarization-ONNX), pinned to one revision. The model is NVIDIA's, under the [OpenMDW license](https://huggingface.co/nvidia/Nemotron-3-Diarization). Both downloads are only kept when their SHA-256 matches the one the app ships with. ONNX Runtime is compiled into the binary, so nothing else is needed at runtime.
 
 ### Languages
 
-The Language dropdowns offer Auto-detect, English, Dutch, German, French, Spanish, Italian and Portuguese. Whisper knows many more; add the ones you need in `~/.config/omarchy-meeting-recorder/config.toml`, by code or by English name:
+The Language dropdowns offer Auto-detect, English, Dutch, German, French, Spanish, Italian and Portuguese. Cohere accepts a smaller set of languages than Whisper. Unsupported selections can fail locally. For whisper.cpp, add the ones you need in `~/.config/omarchy-meeting-recorder/config.toml`, by code or by English name:
 
 ```toml
 languages = ["th", "ja", "Korean"]
 ```
 
-They are added after the built-in ones, named the way whisper names them (Thai, Japanese, Korean), and picked up the next time the app starts. A name whisper does not know is skipped. The `.en` models only transcribe English, so use a multilingual model, like the default `large-v3-turbo`, for other languages.
+They are added after the built-in ones, named the way whisper names them (Thai, Japanese, Korean), and picked up the next time the app starts. A name whisper does not know is skipped. The `.en` models only transcribe English, so use a multilingual model, like `large-v3-turbo`, for other languages.
 
 ## Actions
 
@@ -217,7 +207,7 @@ Your own scripts, picked from the **Actions** menu on the done page: store the t
 
 ## Privacy
 
-The audio, the transcript and everything else stay on your computer. The only thing that leaves it is the transcript text for the chapters, and only when you have set a default agent: it goes to that agent's service, the one you already chose and pay for. No agent, no chapters, nothing sent. Actions are yours: they send whatever your scripts send, and only when you pick one.
+Speech recognition and speaker identification run on your computer. When a supported default agent is configured, automatic chapters send the transcript text to that agent for eligible meetings. Custom actions can also send data, including actions configured to run automatically.
 
 ## Requirements
 
@@ -231,7 +221,8 @@ The audio, the transcript and everything else stay on your computer. The only th
 ## Build from source
 
 ```bash
-cargo build --release
+cargo build --release --locked
+mkdir -p ~/.local/bin ~/.local/share/applications
 ln -s "$PWD/target/release/omarchy-meeting-recorder" ~/.local/bin/omarchy-meeting-recorder
 ln -s "$PWD/data/omarchy-meeting-recorder.desktop" ~/.local/share/applications/
 mkdir -p ~/.local/share/mime/packages
@@ -242,7 +233,7 @@ xdg-mime default omarchy-meeting-recorder.desktop application/x-omarchy-meeting
 
 The last three lines register the `.meeting-recorder` file type, so a double-click opens the meeting in the app. File managers that go through GIO (Nautilus) pick that up right away; restart Nautilus if it still opens the file as text. `xdg-open`, which most launchers and terminals use on Hyprland, looks at the contents with `file` instead and sees JSON, so it opens the file in your text editor. Install `perl-file-mimeinfo` (`yay -S perl-file-mimeinfo`) and `xdg-open` goes by the registered type too.
 
-The default build includes whisper.cpp's Vulkan backend and uses a compatible GPU when available. With no usable GPU it falls back to the CPU. GPU support accelerates speech-to-text; speaker identification still runs on the CPU. Processing time depends on the model, audio and hardware, and can be substantial for long recordings on CPU.
+The default build includes Vulkan acceleration for the optional whisper.cpp models. With no usable GPU it falls back to the CPU. GPU support accelerates speech-to-text; speaker identification still runs on the CPU. Processing time depends on the model, audio and hardware, and can be substantial for long recordings on CPU.
 
 On Arch, the default build needs `vulkan-headers` and `shaderc`. The installed binary needs `vulkan-icd-loader`, plus the Vulkan driver appropriate for your GPU to use acceleration. Existing CPU-only release binaries do not gain GPU support from installing a driver: rebuild or install a release compiled with Vulkan enabled. Restart the recorder after replacing its binary, once any recording or processing has finished.
 
@@ -313,7 +304,7 @@ omarchy-meeting-recorder transcribe mic.ogg computer.ogg --language en > transcr
 omarchy-meeting-recorder transcribe-file interview.mp3 --speakers 2 > transcript.md
 ```
 
-Any format ffmpeg can read works. `--language` takes `auto` (the default) or any language code whisper knows, such as `en`, `nl` or `th`.
+Any format ffmpeg can read works. `--language` takes `auto` (the default) or a language code supported by the selected model, such as `en` or `nl`.
 
 ## The screenshots
 
