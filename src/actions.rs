@@ -67,6 +67,7 @@ fn parse(text: &str) -> Vec<Action> {
         if let Some(action) = current.take()
             && !action.name.is_empty()
             && !action.command.is_empty()
+            && action.command.trim() != "haoshoku-meeting-superwhisper"
         {
             actions.push(action);
         }
@@ -302,6 +303,31 @@ fn find_url(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_retired_haoshoku_action_is_skipped() {
+        let actions = parse(
+            r#"
+[[action]]
+name = "Transcribe with Superwhisper"
+command = "haoshoku-meeting-superwhisper"
+auto = true
+start = true
+
+[[action]]
+name = "Transcribe with Superwhisper"
+command = "haoshoku-meeting-superwhisper-extra"
+auto = true
+
+[[action]]
+name = "Renamed"
+command = 'haoshoku-meeting-superwhisper' # old install
+"#,
+        );
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].command, "haoshoku-meeting-superwhisper-extra");
+        assert!(actions[0].auto);
+    }
 
     #[test]
     fn reads_actions_and_skips_the_rest() {
